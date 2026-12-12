@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Zing.app
+        run: ./Scripts/build_app.sh
+      - name: Unit tests
+        run: ./Scripts/test.sh
+      # Offline on purpose: fixtures only, so a Tenor outage or a blocked
+      # datacenter IP can never fail a build.
+      - name: Smoke test
+        run: ./build/Zing.app/Contents/MacOS/Zing --smoke-test

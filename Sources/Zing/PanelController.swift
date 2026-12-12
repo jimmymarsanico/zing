@@ -178,6 +178,21 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         if panel.isVisible { hide() } else { show() }
     }
 
+    /// Pays the one-off costs of a window's first appearance (backing store,
+    /// first layout, first draw) at launch, invisibly, so that the first
+    /// summon is as fast as every later one.
+    func prewarm() {
+        guard !panel.isVisible else { return }
+        position()
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.orderFrontRegardless()
+        panel.displayIfNeeded()
+        panel.orderOut(nil)
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = 1
+    }
+
     func show() {
         let start = CACurrentMediaTime()
         releaseWork?.cancel()
@@ -197,7 +212,9 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         let provider = model.provider
         Task.detached(priority: .userInitiated) { await provider.prepare() }
         model.loadTrending()
-        render()
+        // Nothing to rebuild unless the content changed while hidden: the
+        // views are kept alive precisely so that showing is cheap.
+        if displayedKey.isEmpty { render() }
         if playersReleased {
             playersReleased = false
             grid.reattachPlayers()
@@ -383,6 +400,9 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         statusLabel.textColor = .secondaryLabelColor
         if !model.isSearching, case .failed(let error) = model.trendingPhase, !grid.isEmpty, !grid.scrollView.isHidden {
             statusLabel.stringValue = error == .offline ? "Offline — showing saved GIFs" : "Trending is unavailable"
+        } else if let item = actionableItem(), !item.title.isEmpty {
+            // What Return will copy.
+            statusLabel.stringValue = item.title
         } else {
             statusLabel.stringValue = ""
         }
@@ -630,6 +650,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     func gridSelectionDidChange() {
         schedulePrefetch()
+        refreshStatus()
     }
 
     func gridDidNearEnd() {
@@ -665,6 +686,10 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     func simulateMove(_ direction: GridController.Direction) { moveSelection(direction) }
     func showToastForSnapshot(symbol: String, text: String) { toast.show(symbol: symbol, text: text, duration: nil) }
     var rootView: NSView { background }
+    var fieldText: String { field.stringValue }
+    func moveCaretToEnd() {
+        field.currentEditor()?.selectedRange = NSRange(location: field.stringValue.utf16.count, length: 0)
+    }
 }
 
 /// An NSMenuItem that runs a closure.

@@ -153,7 +153,9 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
         let previousSection = selection.map { sections.indices.contains($0.section) ? sections[$0.section].kind : nil } ?? nil
 
         sections = newSections.filter { !$0.items.isEmpty }
-        let width = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : Theme.panelWidth
+        // The full width, not contentSize: a legacy (always-visible) scroller
+        // would otherwise make the right margin wider than the left.
+        let width = scrollView.bounds.width > 0 ? scrollView.bounds.width : Theme.panelWidth
         geometry = JustifiedLayout.compute(
             sections: sections.map {
                 GridSectionSpec(title: $0.title, aspects: $0.items.map(\.aspectRatio),
@@ -321,6 +323,8 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
             return player.loadedQuality >= 2 || !wantsSharpPreview(item, cellHeight: cell.bounds.height)
         }
     }
+
+    var visibleCellCount: Int { collectionView.visibleItems().count }
 
     var onFirstPreviewFrame: (() -> Void)?
 

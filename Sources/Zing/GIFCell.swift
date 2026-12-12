@@ -142,16 +142,10 @@ final class GIFCellView: NSView {
         imageView.frame = bounds
         keyline.frame = bounds.insetBy(dx: -5, dy: -5)
         ring.frame = bounds.insetBy(dx: -3.5, dy: -3.5)
-        // The view is not flipped: maxY is the top edge.
-        saveButton.frame.origin = NSPoint(x: bounds.maxX - 26 - 6, y: bounds.maxY - 26 - 6)
-        favoriteButton.frame.origin = NSPoint(x: saveButton.frame.minX - 26 - 5, y: saveButton.frame.minY)
-        if bounds.width < 76 {
-            // Too narrow for both: keep the favorite star.
-            favoriteButton.frame.origin = saveButton.frame.origin
-        }
         progressTrack.frame = NSRect(x: 8, y: 8, width: max(bounds.width - 16, 0), height: 6)
         CATransaction.commit()
         refreshProgress()
+        refreshChrome()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -178,6 +172,11 @@ final class GIFCellView: NSView {
         // A favorite keeps its star visible so the state is readable at rest.
         favoriteButton.isHidden = !(hovering || isFavorite)
         saveButton.isHidden = !hovering || narrow
+        // Top-right corner (the view is not flipped: maxY is the top edge).
+        // The star sits in the corner unless the save button is there.
+        let corner = NSPoint(x: bounds.maxX - 26 - 6, y: bounds.maxY - 26 - 6)
+        saveButton.frame.origin = corner
+        favoriteButton.frame.origin = saveButton.isHidden ? corner : NSPoint(x: corner.x - 26 - 5, y: corner.y)
         CATransaction.commit()
     }
 

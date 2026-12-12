@@ -116,7 +116,6 @@ enum DevTools {
             line += ", key window: \((reply["key"] as? String) == "1" ? "yes" : "NO")"
             if let ms = reply["ms"] as? String { line += ", shown in \(ms) ms" }
         }
-        line += ", Zing active: \((reply["zingActive"] as? String) == "1" ? "yes" : "no")"
         line += ", frontmost app: \(reply["frontmost"] as? String ?? "?")"
         print(line)
         return 0
@@ -178,9 +177,4 @@ enum DevTools {
         }
         try data.write(to: url)
     }
-}
-
-extension DevTools {
-    static func snapshot(to directory: String, query: String, dark: Bool) -> Int32 { 2 }
-    static func runTimings(query: String) -> Int32 { 2 }
 }

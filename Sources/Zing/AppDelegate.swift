@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Net.warmConnections()
         MediaStore.shared.pruneCache()
+        DispatchQueue.main.async { [weak self] in self?.panelController.prewarm() }
 
         HotkeyCenter.shared.handlers[HotkeyID.summon] = { [weak self] in self?.togglePanel() }
         _ = HotkeyStore.shared // loads (or defaults) and registers the shortcut
@@ -65,40 +66,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.hide()
             return
         }
-        // Settings is a normal window that makes Zing the active app; get it
-        // out of the way so the app the user was in is frontmost again.
-        settingsWindowController.closeIfOpen()
-        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
-        panelController.show()
+        showPanel()
+    }
+
+    /// Shows the panel, first getting Settings out of the way if it is open.
+    /// Settings is a normal window that makes Zing the active app; closing it
+    /// and hiding the app hands focus back to the app the user was in, which
+    /// is where the paste has to land. The panel then opens over that app.
+    private func showPanel(then completion: (() -> Void)? = nil) {
+        let open = { [weak self] in
+            if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+            self?.panelController.show()
+            completion?()
+        }
+        if settingsWindowController.isOpen || (NSApp.isActive && !panelController.isVisible) {
+            settingsWindowController.closeIfOpen()
+            NSApp.hide(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: open)
+        } else {
+            open()
+        }
     }
 
     @objc private func toggleRequested() {
-        togglePanel()
-        // Reply once the show has been timed (it records on the next turn).
-        DispatchQueue.main.async {
+        let reply = { [weak self] in
+            // Reply once the show has been timed (it records on the next turn).
             DispatchQueue.main.async {
-                let visible = self.panelController.isVisible
-                var info: [String: String] = [
-                    "visible": visible ? "1" : "0",
-                    "key": self.panelController.panel.isKeyWindow ? "1" : "0",
-                    "zingActive": NSApp.isActive ? "1" : "0",
-                    "frontmost": NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
-                ]
-                if visible, let ms = Timings.shared.last["hotkey-to-shown"] {
-                    info["ms"] = String(format: "%.1f", ms)
-                }
-                DistributedNotificationCenter.default().postNotificationName(
-                    Self.toggledNotification, object: nil, userInfo: info, deliverImmediately: true)
+                DispatchQueue.main.async { self?.postToggleReply() }
             }
+        }
+        if panelController.isVisible {
+            panelController.hide()
+            reply()
+        } else {
+            showPanel(then: reply)
         }
     }
 
-    private func tryIt() {
-        settingsWindowController.closeIfOpen()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            if NSApp.isHidden { NSApp.unhideWithoutActivation() }
-            self.panelController.show()
+    private func postToggleReply() {
+        let visible = panelController.isVisible
+        var info: [String: String] = [
+            "visible": visible ? "1" : "0",
+            "key": panelController.panel.isKeyWindow ? "1" : "0",
+            "frontmost": NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
+        ]
+        if visible, let ms = Timings.shared.last["hotkey-to-shown"] {
+            info["ms"] = String(format: "%.1f", ms)
         }
+        DistributedNotificationCenter.default().postNotificationName(
+            Self.toggledNotification, object: nil, userInfo: info, deliverImmediately: true)
+    }
+
+    private func tryIt() {
+        showPanel()
     }
 
     // MARK: - Status item
@@ -133,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func searchFromMenu() {
-        if !panelController.isVisible { togglePanel() }
+        if !panelController.isVisible { showPanel() }
     }
 
     @objc private func openSettings() {
