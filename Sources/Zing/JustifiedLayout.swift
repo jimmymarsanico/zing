@@ -12,6 +12,9 @@ struct GridSectionSpec {
     /// Leave a trailing partial row out. Used while more pages can still
     /// arrive, so the grid never reflows when they do.
     var hidesIncompleteLastRow = false
+    /// Overrides the default row height (Favorites and Recents use shorter
+    /// rows so that more of them fit above Trending).
+    var rowHeight: CGFloat?
 }
 
 struct GridPosition: Hashable {
@@ -130,7 +133,10 @@ enum JustifiedLayout {
         let available = max(width - metrics.insets.width * 2, 50)
         var y = metrics.insets.height
 
+        let defaults = metrics
         for (sectionIndex, section) in sections.enumerated() {
+            var metrics = defaults
+            if let rowHeight = section.rowHeight { metrics.rowHeight = rowHeight }
             var frames: [CGRect] = []
             if section.aspects.isEmpty {
                 geometry.itemFrames.append([])

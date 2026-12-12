@@ -297,8 +297,9 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     private func homeSections() -> [GridSection] {
         [
-            GridSection(kind: .favorites, title: "Favorites", items: library.favorites),
-            GridSection(kind: .recents, title: "Recently copied", items: library.recents, maxRows: 2),
+            GridSection(kind: .favorites, title: "Favorites", items: library.favorites, isCompact: true),
+            GridSection(kind: .recents, title: "Recently copied", items: library.recents, maxRows: 2,
+                        isCompact: true),
             GridSection(kind: .trending, title: "Trending on \(model.provider.displayName)", items: model.trending,
                         hasMore: model.trendingNext != nil)
         ]

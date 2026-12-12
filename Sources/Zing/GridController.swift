@@ -9,6 +9,10 @@ struct GridSection {
     var maxRows: Int?
     /// More pages may still arrive for this section.
     var hasMore = false
+    /// Shorter rows (Favorites, Recents).
+    var isCompact = false
+
+    static let compactRowHeight: CGFloat = 92
 }
 
 /// Lays items out from a precomputed `GridGeometry`.
@@ -159,7 +163,8 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
         geometry = JustifiedLayout.compute(
             sections: sections.map {
                 GridSectionSpec(title: $0.title, aspects: $0.items.map(\.aspectRatio),
-                                maxRows: $0.maxRows, hidesIncompleteLastRow: $0.hasMore)
+                                maxRows: $0.maxRows, hidesIncompleteLastRow: $0.hasMore,
+                                rowHeight: $0.isCompact ? GridSection.compactRowHeight : nil)
             },
             width: width)
         layout.geometry = geometry
