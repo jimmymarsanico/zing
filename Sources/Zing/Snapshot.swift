@@ -135,13 +135,20 @@ extension DevTools {
 
         // Settings.
         let settings = NSHostingView(rootView: SettingsView())
-        settings.appearance = appearance
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: settings.fittingSize),
+        let size = settings.fittingSize
+        let backdrop = NSBox(frame: NSRect(origin: .zero, size: size))
+        backdrop.boxType = .custom
+        backdrop.borderWidth = 0
+        backdrop.fillColor = .windowBackgroundColor
+        backdrop.contentViewMargins = .zero
+        settings.frame = backdrop.bounds
+        backdrop.addSubview(settings)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.appearance = appearance
-        window.contentView = settings
+        window.contentView = backdrop
         spin(0.2)
-        write(settings, "settings")
+        write(backdrop, "settings")
 
         print("snapshot: wrote \(written.joined(separator: ", ")) to \(dir.path)")
         return written.isEmpty ? 1 : 0

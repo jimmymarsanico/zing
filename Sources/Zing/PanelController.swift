@@ -24,7 +24,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     private let background = PanelBackgroundView()
     private let searchIcon = NSImageView()
-    private let field = NSTextField()
+    private let field = SearchField()
     private let spinner = NSProgressIndicator()
     private let topSeparator = SeparatorView()
     private let bottomSeparator = SeparatorView()
@@ -41,8 +41,15 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     private var prefetch: GIFDownload?
     private var prefetchWork: DispatchWorkItem?
     private var pendingCopy: (item: GIFItem, download: GIFDownload, token: UUID, start: CFTimeInterval)?
-    private var releaseWork: DispatchWorkItem?
-    private var playersReleased = false
+    /// Return was pressed while this query's results were still loading;
+    /// copy its first result when they arrive.
+    private var queuedReturnQuery: String?
+    private var queuedReturnTimeout: DispatchWorkItem?
+    private var isRenderSuspended = false
+    private var needsRender = false
+    private var unloadWork: DispatchWorkItem?
+    private var playersUnloaded = false
+    private var currentMessageHasAction = false
     private var hiddenAt = Date.distantPast
     var lastHidden: Date { hiddenAt }
     private var clearOnNextShow = false
@@ -95,11 +102,14 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         field.textColor = .labelColor
         field.placeholderAttributedString = NSAttributedString(
             string: "Search GIFs",
-            attributes: [.font: Theme.font(22, .regular), .foregroundColor: NSColor.tertiaryLabelColor])
+            attributes: [.font: Theme.font(22, .regular), .foregroundColor: NSColor.secondaryLabelColor])
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.cell?.usesSingleLineMode = true
         field.delegate = self
+        // While a copy is waiting on its download, typing must not cancel it
+        // (a reflexive ⌘V would otherwise paste into the field and do that).
+        field.allowsEdits = { [weak self] in self?.pendingCopy == nil }
         field.setAccessibilityLabel("Search GIFs")
         let fieldHeight: CGFloat = 30
         field.frame = NSRect(x: 52, y: barY + (Theme.searchBarHeight - fieldHeight) / 2 - 1,
@@ -132,14 +142,12 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
         footer.frame = NSRect(x: 0, y: 0, width: size.width, height: Theme.footerHeight)
         background.addSubview(footer)
-        var x: CGFloat = 16
-        for (key, action) in [("↩", "Copy"), ("⌘S", "Save"), ("⌘D", "Favorite")] {
+        for (key, action) in [("↩", "Copy"), ("⌘S", "Save"), ("⌘D", "Favorite"), ("esc", "Close")] {
             let hint = KeyHintView(key: key, action: action)
-            hint.frame.origin = NSPoint(x: x, y: (Theme.footerHeight - 18) / 2)
             footer.addSubview(hint)
             hints.append(hint)
-            x = hint.frame.maxX + 16
         }
+        layoutHints()
 
         gearButton.isBordered = false
         gearButton.title = ""
@@ -165,9 +173,8 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
         statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.frame = NSRect(x: x, y: (Theme.footerHeight - 16) / 2,
-                                   width: max(attribution.frame.minX - 14 - x, 0), height: 16)
         footer.addSubview(statusLabel)
+        layoutHints()
 
         background.addSubview(toast)
     }
@@ -195,8 +202,9 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     func show() {
         let start = CACurrentMediaTime()
-        releaseWork?.cancel()
 
+        // Everything below may change model state several times; draw once.
+        isRenderSuspended = true
         // A copy ends the errand, and so does a long absence: start fresh.
         if clearOnNextShow || Date().timeIntervalSince(hiddenAt) > 20 {
             if !field.stringValue.isEmpty {
@@ -204,6 +212,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
                 model.setQuery("")
             }
             displayedKey = "" // back to the top of the home grid
+            needsRender = true
         }
         clearOnNextShow = false
         toast.dismiss(animated: false)
@@ -212,12 +221,16 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         let provider = model.provider
         Task.detached(priority: .userInitiated) { await provider.prepare() }
         model.loadTrending()
-        // Nothing to rebuild unless the content changed while hidden: the
-        // views are kept alive precisely so that showing is cheap.
-        if displayedKey.isEmpty { render() }
-        if playersReleased {
-            playersReleased = false
-            grid.reattachPlayers()
+        // Reopening on a failure should try again, not show the same error.
+        if model.isSearching, case .failed = model.phase { model.retry() }
+        isRenderSuspended = false
+        // Nothing to rebuild unless something changed: the views are kept
+        // alive precisely so that showing is cheap.
+        if needsRender { render() }
+        unloadWork?.cancel()
+        if playersUnloaded {
+            playersUnloaded = false
+            grid.reloadVisiblePreviews()
         }
 
         position()
@@ -235,9 +248,13 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         }
     }
 
+    /// Hides the panel. A copy that is still downloading is not abandoned:
+    /// Return was pressed, so it finishes in the background and the HUD
+    /// confirms it. Players keep their current frame, so the next summon
+    /// shows the grid as it was instead of placeholders.
     func hide() {
         guard panel.isVisible else { return }
-        cancelPendingCopy(silently: true)
+        clearQueuedReturn()
         prefetchWork?.cancel()
         media.cancelIfUnclaimed(prefetch)
         prefetch = nil
@@ -245,18 +262,21 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         panel.orderOut(nil)
         hiddenAt = Date()
         AnimationClock.shared.setPaused(true)
-
-        // Give decode state back after a while; the next show re-attaches
-        // from the in-memory preview cache.
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.panel.isVisible else { return }
-            self.grid.releasePlayers()
-            self.playersReleased = true
-        }
-        releaseWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: work)
         media.pruneCache()
+
+        // After a minute out of sight, give the decoders back. The tiles keep
+        // their last frame, so the next summon still opens on pictures.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.panel.isVisible, self.pendingCopy == nil else { return }
+            self.grid.unloadPlayers()
+            self.playersUnloaded = true
+        }
+        unloadWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: work)
     }
+
+    /// Developer tools: make the next show behave like one after a long absence.
+    func simulateLongAbsence() { hiddenAt = .distantPast }
 
     /// Centered horizontally in the upper third of the screen under the mouse.
     private func position() {
@@ -300,7 +320,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
             GridSection(kind: .favorites, title: "Favorites", items: library.favorites, isCompact: true),
             GridSection(kind: .recents, title: "Recently copied", items: library.recents, maxRows: 2,
                         isCompact: true),
-            GridSection(kind: .trending, title: "Trending on \(model.provider.displayName)", items: model.trending,
+            GridSection(kind: .trending, title: "Trending", items: model.trending,
                         hasMore: model.trendingNext != nil)
         ]
     }
@@ -344,7 +364,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     private func failureContent(_ error: ProviderError) -> Content {
         .message(symbol: error == .offline ? "wifi.slash" : "exclamationmark.triangle",
-                 title: error.title, detail: error.detail, action: "Try again")
+                 title: error.title, detail: error.detail, action: "Try again  ↩")
     }
 
     private static func shortened(_ text: String) -> String {
@@ -352,7 +372,13 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     }
 
     private func render() {
+        guard !isRenderSuspended else {
+            needsRender = true
+            return
+        }
+        needsRender = false
         let content = currentContent()
+        currentMessageHasAction = false
         switch content {
         case .grid(let sections, let key, let dimmed):
             let reset = key != displayedKey
@@ -373,7 +399,9 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
             skeleton.isHidden = true
             message.isHidden = false
             message.show(symbol: symbol, title: title, detail: detail, actionTitle: action)
+            currentMessageHasAction = action != nil
         }
+        resolveQueuedReturn()
 
         let busy = model.phase == .loading || model.isLoadingMore
             || (!model.isSearching && model.trendingPhase == .loading)
@@ -381,7 +409,11 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         refreshStatus()
         if case .downloading(let fraction)? = override, let item = grid.selectedItem {
             grid.setProgress(fraction, for: item.id)
-            statusLabel.stringValue = "Downloading… \(Int(fraction * 100))%"
+            statusLabel.stringValue = "Copying… \(Int(fraction * 100))%"
+            statusLabel.textColor = .labelColor
+            hints[0].setAction("Copying…")
+            hints[3].setAction("Cancel")
+            layoutHints()
         }
     }
 
@@ -392,9 +424,15 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     }
 
     private func refreshStatus() {
+        defer { refreshHints() }
         if let pendingCopy {
             let percent = Int(pendingCopy.download.fraction * 100)
-            statusLabel.stringValue = "Downloading… \(percent)%  ·  esc to cancel"
+            statusLabel.stringValue = "Copying… \(percent)%"
+            statusLabel.textColor = .labelColor
+            return
+        }
+        if queuedReturnQuery != nil {
+            statusLabel.stringValue = "Copying the first result…"
             statusLabel.textColor = .labelColor
             return
         }
@@ -409,16 +447,47 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         }
     }
 
+    /// The footer says what the keys do *now*: hints dim when there is
+    /// nothing to act on, ⌘D names the direction it will go, and esc names
+    /// the step it will take.
+    private func refreshHints() {
+        guard hints.count == 4 else { return }
+        let item = actionableItem()
+        let pending = pendingCopy != nil
+        let canRetry = currentMessageHasAction && !message.isHidden
+        hints[0].setAction(pending ? "Copying…" : (canRetry ? "Try again" : "Copy"))
+        hints[0].isDimmed = !pending && !canRetry && item == nil && queuedReturnQuery == nil
+        hints[1].isDimmed = item == nil
+        hints[2].setAction(item.map { library.isFavorite($0.id) } == true ? "Unfavorite" : "Favorite")
+        hints[2].isDimmed = item == nil
+        hints[3].setAction(pending ? "Cancel" : (field.stringValue.isEmpty ? "Close" : "Clear"))
+        layoutHints()
+    }
+
+    private func layoutHints() {
+        var x: CGFloat = 16
+        for hint in hints {
+            hint.frame.origin = NSPoint(x: x, y: (Theme.footerHeight - 18) / 2)
+            x = hint.frame.maxX + 14
+        }
+        statusLabel.frame = NSRect(x: x, y: (Theme.footerHeight - 16) / 2,
+                                   width: max(attribution.frame.minX - 14 - x, 0), height: 16)
+    }
+
     // MARK: Keyboard
 
     func controlTextDidChange(_ notification: Notification) {
-        cancelPendingCopy(silently: true)
+        clearQueuedReturn()
         model.setQuery(field.stringValue)
+        refreshHints()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         // While an input method is composing, the keys belong to it.
         if textView.hasMarkedText() { return false }
+        // While a copy is downloading only Esc does anything: a stray arrow
+        // or Return must not cancel or restart it.
+        if pendingCopy != nil, selector != #selector(NSResponder.cancelOperation(_:)) { return true }
         switch selector {
         case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.insertBacktab(_:)):
             moveSelection(.left)
@@ -448,14 +517,16 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     private func moveSelection(_ direction: GridController.Direction) {
         guard !grid.scrollView.isHidden else { return }
-        cancelPendingCopy(silently: true)
+        clearQueuedReturn()
         grid.moveSelection(direction)
     }
 
-    /// Esc: cancel a download in progress, else clear the query, else close.
+    /// Esc: cancel a copy in progress, else clear the query, else close.
     private func escape() {
         if pendingCopy != nil {
             cancelPendingCopy(silently: false)
+        } else if queuedReturnQuery != nil {
+            clearQueuedReturn()
         } else if !field.stringValue.isEmpty {
             field.stringValue = ""
             model.setQuery("")
@@ -477,6 +548,11 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         case ",":
             openSettings()
             return true
+        case "c":
+            // With no text selected in the field, ⌘C means "copy the GIF".
+            guard (field.currentEditor()?.selectedRange.length ?? 0) == 0 else { return false }
+            activateSelection()
+            return true
         case "w":
             hide()
             return true
@@ -493,8 +569,35 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     }
 
     private func activateSelection() {
-        guard let item = actionableItem() else { return }
-        copy(item)
+        if let item = actionableItem() {
+            copy(item)
+        } else if currentMessageHasAction, !message.isHidden {
+            model.retry()
+        } else if model.isSearching, model.phase == .loading {
+            // Type, Return, done: remember the Return and copy the first
+            // result of this query the moment it arrives.
+            queuedReturnQuery = model.query
+            queuedReturnTimeout?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.clearQueuedReturn() }
+            queuedReturnTimeout = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+            refreshStatus()
+        }
+    }
+
+    private func clearQueuedReturn() {
+        guard queuedReturnQuery != nil else { return }
+        queuedReturnQuery = nil
+        queuedReturnTimeout?.cancel()
+        refreshStatus()
+    }
+
+    private func resolveQueuedReturn() {
+        guard let queued = queuedReturnQuery, model.phase != .loading else { return }
+        clearQueuedReturn()
+        if model.phase == .loaded, model.resultsQuery == queued, let item = actionableItem() {
+            copy(item)
+        }
     }
 
     // MARK: Prefetch
@@ -528,13 +631,13 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
         let start = CACurrentMediaTime()
         cancelPendingCopy(silently: true)
         let download = media.download(item)
-        download.isClaimed = true
         switch download.state {
         case .finished(let url):
             finishCopy(item, file: url, start: start, wasReady: true)
         case .failed(let error):
             copyFailed(error)
         case .running:
+            download.claim()
             grid.setProgress(download.fraction, for: item.id)
             let token = download.observe { [weak self] download in
                 guard let self, self.pendingCopy?.download === download else { return }
@@ -559,32 +662,46 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     }
 
     private func finishCopy(_ item: GIFItem, file: URL, start: CFTimeInterval, wasReady: Bool) {
-        guard Clipboard.copyFile(file, to: pasteboard) else {
-            toast.show(symbol: "exclamationmark.triangle.fill", text: "Couldn’t write to the clipboard", isError: true)
+        let target = media.clipboardFile(for: item, source: file)
+        guard Clipboard.copyFile(target, to: pasteboard) else {
+            report(symbol: "exclamationmark.triangle.fill", text: "Couldn’t write to the clipboard", isError: true)
             return
         }
-        media.touch(file)
+        media.touch(target)
         Timings.shared.record(wasReady ? "return-to-clipboard" : "return-to-clipboard-after-download",
                               since: start, note: item.filename)
         clearOnNextShow = true
+        let anchor = panel.frame
         hide()
-        if showsHUD { HUD.shared.show(symbol: "checkmark.circle.fill", text: "Copied") }
+        refreshStatus()
+        if showsHUD { HUD.shared.show(symbol: "checkmark.circle.fill", text: "Copied — ⌘V to paste", over: anchor) }
         library.addRecent(item)
-        onCopied?(item, file)
+        onCopied?(item, target)
     }
 
     private func copyFailed(_ error: Error) {
         if case MediaError.cancelled = error { return }
         let text = Net.isConnectivityError(error) ? "Couldn’t download — check your connection"
                                                   : "Couldn’t download that GIF"
-        toast.show(symbol: "exclamationmark.triangle.fill", text: text, isError: true, duration: 2.4)
+        report(symbol: "exclamationmark.triangle.fill", text: text, isError: true, duration: 2.4)
+    }
+
+    /// Confirms or reports something: in the panel when it is on screen, and
+    /// through the HUD when it is not (a download that finished after the
+    /// panel closed, or a system prompt that took the panel's focus).
+    private func report(symbol: String, text: String, isError: Bool = false, duration: TimeInterval = 1.6) {
+        if panel.isVisible {
+            toast.show(symbol: symbol, text: text, isError: isError, duration: duration)
+        } else if showsHUD {
+            HUD.shared.show(symbol: symbol, text: text, over: panel.frame)
+        }
     }
 
     private func cancelPendingCopy(silently: Bool) {
         guard let pending = pendingCopy else { return }
         pendingCopy = nil
         pending.download.removeObserver(pending.token)
-        pending.download.isClaimed = false
+        pending.download.releaseClaim()
         grid.clearProgress()
         refreshStatus()
         if !silently { toast.show(symbol: "xmark.circle.fill", text: "Copy cancelled", duration: 1.1) }
@@ -592,7 +709,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
 
     func save(_ item: GIFItem) {
         let download = media.download(item)
-        download.isClaimed = true
+        download.claim()
         if download.isRunning {
             toast.show(symbol: "arrow.down.circle.fill", text: "Saving…", duration: nil)
         }
@@ -607,21 +724,25 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
                     try fm.copyItem(at: source, to: destination)
                     return destination
                 }.value
-                self?.toast.show(symbol: "arrow.down.circle.fill",
-                                 text: "Saved to \(directory.lastPathComponent) as \(destination.lastPathComponent)",
-                                 duration: 2.2)
+                self?.report(symbol: "arrow.down.circle.fill",
+                             text: "Saved to \(directory.lastPathComponent) as \(destination.lastPathComponent)",
+                             duration: 2.2)
             } catch {
                 let text = Net.isConnectivityError(error) ? "Couldn’t download — check your connection"
                                                           : "Couldn’t save that GIF"
-                self?.toast.show(symbol: "exclamationmark.triangle.fill", text: text, isError: true, duration: 2.4)
+                self?.report(symbol: "exclamationmark.triangle.fill", text: text, isError: true, duration: 2.4)
             }
         }
     }
 
     func toggleFavorite(_ item: GIFItem) {
         let added = library.toggleFavorite(item)
+        // Favorites only show with an empty search; say so where it helps.
+        let addedText = model.isSearching ? "Added to Favorites — they show when the search is empty"
+                                          : "Added to Favorites"
         toast.show(symbol: added ? "star.fill" : "star.slash.fill",
-                   text: added ? "Added to Favorites" : "Removed from Favorites")
+                   text: added ? addedText : "Removed from Favorites", duration: added ? 2.2 : 1.6)
+        refreshHints()
     }
 
     func copyLink(_ item: GIFItem) {
@@ -630,8 +751,9 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
             return
         }
         Clipboard.copyText(url.absoluteString, to: pasteboard)
+        let anchor = panel.frame
         hide()
-        if showsHUD { HUD.shared.show(symbol: "link.circle.fill", text: "Link copied") }
+        if showsHUD { HUD.shared.show(symbol: "link.circle.fill", text: "Link copied", over: anchor) }
     }
 
     @objc private func openSettings() {
@@ -688,6 +810,7 @@ final class PanelController: NSObject, NSTextFieldDelegate, NSWindowDelegate, Gr
     func showToastForSnapshot(symbol: String, text: String) { toast.show(symbol: symbol, text: text, duration: nil) }
     var rootView: NSView { background }
     var fieldText: String { field.stringValue }
+    var isCopyPending: Bool { pendingCopy != nil }
     func moveCaretToEnd() {
         field.currentEditor()?.selectedRange = NSRange(location: field.stringValue.utf16.count, length: 0)
     }

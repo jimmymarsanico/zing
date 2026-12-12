@@ -10,7 +10,10 @@ final class HUD {
     private var panel: NSPanel?
     private var hideWork: DispatchWorkItem?
 
-    func show(symbol: String, text: String) {
+    /// - Parameter anchor: where the user was just looking (the panel's
+    ///   frame); the HUD appears centred there. Nil uses the lower middle of
+    ///   the screen under the mouse.
+    func show(symbol: String, text: String, over anchor: NSRect? = nil) {
         hideWork?.cancel()
         panel?.orderOut(nil)
         panel = nil
@@ -30,11 +33,15 @@ final class HUD {
         panel.collectionBehavior = [.canJoinAllSpaces, .transient]
         panel.contentView = view
 
-        let mouse = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main {
-            let visible = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: visible.midX - view.frame.width / 2,
-                                         y: visible.minY + 140))
+        if let anchor, anchor.width > 0 {
+            panel.setFrameOrigin(NSPoint(x: anchor.midX - view.frame.width / 2,
+                                         y: anchor.midY - view.frame.height / 2))
+        } else {
+            let mouse = NSEvent.mouseLocation
+            if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main {
+                let visible = screen.visibleFrame
+                panel.setFrameOrigin(NSPoint(x: visible.midX - view.frame.width / 2, y: visible.minY + 140))
+            }
         }
 
         panel.alphaValue = 0
@@ -47,7 +54,7 @@ final class HUD {
 
         let work = DispatchWorkItem { [weak self] in self?.hide() }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
     private func hide() {
@@ -70,12 +77,17 @@ private struct HUDView: View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 22, weight: .medium))
+                .foregroundColor(Color(nsColor: Theme.bolt))
             Text(text)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .lineLimit(1)
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .foregroundColor(.white)
+        // An explicit dark plate rather than a material: legible over any
+        // backdrop, light or dark.
+        .background(Color(nsColor: Theme.ink).opacity(0.94), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
     }
 }

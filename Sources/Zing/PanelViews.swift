@@ -34,6 +34,16 @@ final class ZingPanel: NSPanel {
     }
 }
 
+/// The search field. Edits can be vetoed (while a copy is in flight).
+final class SearchField: NSTextField, NSTextViewDelegate {
+    var allowsEdits: () -> Bool = { true }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
+                           replacementString: String?) -> Bool {
+        allowsEdits()
+    }
+}
+
 /// Rounded vibrancy backdrop.
 final class PanelBackgroundView: NSVisualEffectView {
     override init(frame frameRect: NSRect) {
@@ -72,7 +82,7 @@ final class SkeletonView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let geometry = JustifiedLayout.compute(
             sections: [GridSectionSpec(title: nil, aspects: Self.aspects, maxRows: 4)], width: bounds.width)
-        let color = isDarkAppearance ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.07)
+        let color = isDarkAppearance ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.11)
         color.setFill()
         for frame in geometry.itemFrames.first ?? [] where frame.minY < bounds.maxY {
             NSBezierPath(roundedRect: frame, xRadius: Theme.cellCornerRadius, yRadius: Theme.cellCornerRadius).fill()
@@ -239,6 +249,22 @@ final class KeyHintView: NSView {
         action.font = Theme.font(12, .medium)
         addSubview(key)
         addSubview(action)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        arrange()
+        refreshColors()
+    }
+
+    /// Hints for actions that cannot happen right now are dimmed.
+    var isDimmed = false { didSet { if oldValue != isDimmed { alphaValue = isDimmed ? 0.35 : 1 } } }
+
+    func setAction(_ text: String) {
+        guard action.stringValue != text else { return }
+        action.stringValue = text
+        arrange()
+    }
+
+    private func arrange() {
         key.sizeToFit()
         action.sizeToFit()
         let capWidth = max(key.frame.width + 9, 20)
@@ -246,10 +272,7 @@ final class KeyHintView: NSView {
         key.frame = NSRect(x: 0, y: (18 - key.frame.height) / 2, width: capWidth, height: key.frame.height)
         action.frame.origin = NSPoint(x: capWidth + 5, y: (18 - action.frame.height) / 2)
         frame.size = NSSize(width: action.frame.maxX, height: 18)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
-        setAccessibilityLabel("\(keyText) \(actionText)")
-        refreshColors()
+        setAccessibilityLabel("\(key.stringValue) \(action.stringValue)")
     }
 
     @available(*, unavailable)

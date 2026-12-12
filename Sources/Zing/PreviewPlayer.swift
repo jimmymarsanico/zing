@@ -128,6 +128,21 @@ final class PreviewPlayer {
         }
     }
 
+    /// Gives back the decoder and encoded bytes but keeps the frame on
+    /// screen, so a long-hidden panel costs little and still reappears with
+    /// its pictures in place. `load` brings the animation back.
+    func unload() {
+        AnimationClock.shared.remove(self)
+        lock.lock()
+        source = nil
+        frameCount = 0
+        delays = []
+        index = 0
+        pending = nil
+        quality = 0
+        lock.unlock()
+    }
+
     // MARK: Clock API
 
     /// Background: decodes the next frame if it is due. Returns true when a

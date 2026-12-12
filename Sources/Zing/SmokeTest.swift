@@ -192,7 +192,7 @@ extension DevTools {
         }
 
         do {
-            let key = try await_ { try await provider.discoverKey() }
+            let key = try await_ { try await provider.discoverKey(force: true) }
             c.check(key.count > 20, "key discovery: read API_V2_KEY from tenor.com (\(key.count) chars)")
         } catch {
             c.check(false, "key discovery", detail: "\(error)")

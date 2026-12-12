@@ -110,7 +110,7 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
 
     /// Sharp previews are skipped above this size: not worth the bytes.
     private static let sharpPreviewByteLimit = 1_500_000
-    private static let playerLimit = 90
+    private static let playerLimit = 60
 
     init(media: MediaStore, library: Library) {
         self.media = media
@@ -190,6 +190,8 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
             selection = geometry.first
         }
         collectionView.layoutSubtreeIfNeeded()
+        // Whatever Return would copy must be on screen.
+        if !resetSelection { scrollToSelection() }
         refreshVisibleCells()
         evictPlayers()
         scheduleSharpen()
@@ -206,6 +208,8 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
             cellItem.cell.isFavorite = library.isFavorite(item.id)
             cellItem.cell.progress = progressByID[item.id]
             cellItem.cell.forcesHover = forcesHoverOnSelection && selected
+            // While a copy is downloading, everything but that GIF steps back.
+            cellItem.cell.isDeemphasized = !progressByID.isEmpty && progressByID[item.id] == nil
         }
     }
 
@@ -318,7 +322,7 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
     /// and timings).
     var visiblePreviewsReady: Bool {
         let cells = collectionView.visibleItems().compactMap { ($0 as? GIFCellItem)?.cell }
-        return !cells.isEmpty && cells.allSatisfy { $0.player?.hasDisplayedFrame == true }
+        return !cells.isEmpty && cells.allSatisfy(\.hasFrame)
     }
 
     var visibleSharpPreviewsReady: Bool {
@@ -333,28 +337,33 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
 
     var onFirstPreviewFrame: (() -> Void)?
 
-    private func player(for item: GIFItem) -> PreviewPlayer {
-        if let existing = players[item.id] { return existing }
-        let player = PreviewPlayer(id: item.id)
+    /// A player drives one layer, and the same GIF can be on screen twice
+    /// (in Recents and in Trending, say), so players are per section + GIF.
+    private static func playerKey(_ item: GIFItem, in kind: GridSection.Kind) -> String {
+        "\(kind)/\(item.id)"
+    }
+
+    private func player(for item: GIFItem, in kind: GridSection.Kind) -> PreviewPlayer {
+        let key = Self.playerKey(item, in: kind)
+        if let existing = players[key] { return existing }
+        let player = PreviewPlayer(id: key)
         player.onFirstFrame = { [weak self] in self?.onFirstPreviewFrame?() }
-        players[item.id] = player
+        players[key] = player
         return player
     }
 
     private func startPreviewLoad(for item: GIFItem, player: PreviewPlayer) {
-        guard player.loadedQuality == 0, previewLoads[item.id] == nil else { return }
-        if let cached = media.cachedPreviewData(for: item.preview) {
-            // Seen this session: decode the first frame off-main, no network.
-            DispatchQueue.global(qos: .userInitiated).async { player.load(cached, quality: 1) }
-            return
-        }
+        let key = player.id
+        guard player.loadedQuality == 0, previewLoads[key] == nil else { return }
         let media = self.media
-        previewLoads[item.id] = Task(priority: .userInitiated) { @MainActor [weak self] in
-            // The fetch and the decode both happen off the main thread.
+        previewLoads[key] = Task(priority: .userInitiated) { @MainActor [weak self] in
+            // The fetch (memory cache, disk cache, then network) and the
+            // decode both happen off the main thread.
             if let data = try? await media.previewData(for: item.preview, itemID: item.id) {
                 await Task.detached(priority: .userInitiated) { player.load(data, quality: 1) }.value
             }
-            self?.previewLoads[item.id] = nil
+            // A cancelled task may have been replaced; leave the newer one be.
+            if !Task.isCancelled { self?.previewLoads[key] = nil }
         }
     }
 
@@ -380,17 +389,19 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
 
     private func sharpenVisible() {
         guard scrollView.window?.isVisible == true || forcesSharpening else { return }
+        evictPlayers()
         for case let cellItem as GIFCellItem in collectionView.visibleItems() {
             let cell = cellItem.cell
             guard let item = cell.item, let player = cell.player, let sharp = item.sharpPreview,
-                  player.loadedQuality == 1, sharpLoads[item.id] == nil,
+                  player.loadedQuality == 1, sharpLoads[player.id] == nil,
                   wantsSharpPreview(item, cellHeight: cell.bounds.height) else { continue }
             let media = self.media
-            sharpLoads[item.id] = Task(priority: .utility) { @MainActor [weak self] in
+            let key = player.id
+            sharpLoads[key] = Task(priority: .utility) { @MainActor [weak self] in
                 if let data = try? await media.previewData(for: sharp, itemID: item.id) {
                     await Task.detached(priority: .utility) { player.load(data, quality: 2) }.value
                 }
-                self?.sharpLoads[item.id] = nil
+                if !Task.isCancelled { self?.sharpLoads[key] = nil }
             }
         }
     }
@@ -398,18 +409,15 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
     /// Snapshots render a never-shown window, so `window.isVisible` is false.
     var forcesSharpening = false
 
+    /// Players for GIFs no longer on screen are kept for a while (scrolling
+    /// back is instant) and dropped oldest-first beyond a limit.
     private func evictPlayers() {
         guard players.count > Self.playerLimit else { return }
-        var current = Set<String>()
-        for section in sections { for item in section.items.prefix(60) { current.insert(item.id) } }
-        let attached = Set(collectionView.visibleItems().compactMap { ($0 as? GIFCellItem)?.cell.item?.id })
+        let attached = Set(collectionView.visibleItems().compactMap { ($0 as? GIFCellItem)?.cell.player?.id })
         let candidates = players.values
             .filter { !attached.contains($0.id) }
-            .sorted { lhs, rhs in
-                let l = current.contains(lhs.id), r = current.contains(rhs.id)
-                return l != r ? !l : lhs.lastUsed < rhs.lastUsed
-            }
-        for player in candidates.prefix(players.count - Self.playerLimit * 2 / 3) {
+            .sorted { $0.lastUsed < $1.lastUsed }
+        for player in candidates.prefix(players.count - Self.playerLimit / 2) {
             players[player.id] = nil
             previewLoads[player.id]?.cancel()
             previewLoads[player.id] = nil
@@ -418,21 +426,25 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
         }
     }
 
-    /// Drops every player (panel hidden for a while): frees decode state.
-    func releasePlayers() {
-        for case let cellItem as GIFCellItem in collectionView.visibleItems() { cellItem.cell.releasePlayer() }
+    /// Panel hidden for a while: free decode state, keep the visible frames.
+    func unloadPlayers() {
         for task in previewLoads.values { task.cancel() }
         for task in sharpLoads.values { task.cancel() }
         previewLoads.removeAll()
         sharpLoads.removeAll()
-        players.removeAll()
+        let attached = Set(collectionView.visibleItems().compactMap { ($0 as? GIFCellItem)?.cell.player?.id })
+        for (key, player) in players {
+            if attached.contains(key) { player.unload() } else { players[key] = nil }
+        }
     }
 
-    /// Re-attaches players after `releasePlayers()`.
-    func reattachPlayers() {
-        collectionView.reloadData()
-        collectionView.layoutSubtreeIfNeeded()
-        refreshVisibleCells()
+    /// After `unloadPlayers()`: start the visible previews moving again.
+    func reloadVisiblePreviews() {
+        for case let cellItem as GIFCellItem in collectionView.visibleItems() {
+            if let item = cellItem.cell.item, let player = cellItem.cell.player {
+                startPreviewLoad(for: item, player: player)
+            }
+        }
         scheduleSharpen()
     }
 
@@ -452,8 +464,11 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
               sections[indexPath.section].items.indices.contains(indexPath.item) else { return cellItem }
         let item = sections[indexPath.section].items[indexPath.item]
         let position = GridPosition(section: indexPath.section, item: indexPath.item)
-        let player = player(for: item)
+        let kind = sections[indexPath.section].kind
+        let player = player(for: item, in: kind)
         gifCell.cell.delegate = self
+        // Under a "Favorites" heading a star on every tile is just clutter.
+        gifCell.cell.showsFavoriteBadgeAtRest = kind != .favorites
         if let frame = geometry.frame(at: position) { gifCell.cell.setFrameSize(frame.size) }
         gifCell.cell.configure(item: item, player: player,
                                isFavorite: library.isFavorite(item.id),
@@ -482,9 +497,9 @@ final class GridController: NSObject, NSCollectionViewDataSource, NSCollectionVi
                         forRepresentedObjectAt indexPath: IndexPath) {
         guard let gifCell = item as? GIFCellItem else { return }
         // A preview that scrolled away before it loaded is not worth finishing.
-        if let id = gifCell.cell.item?.id, gifCell.cell.player?.loadedQuality == 0 {
-            previewLoads[id]?.cancel()
-            previewLoads[id] = nil
+        if let player = gifCell.cell.player, player.loadedQuality == 0 {
+            previewLoads[player.id]?.cancel()
+            previewLoads[player.id] = nil
         }
         gifCell.cell.releasePlayer()
     }

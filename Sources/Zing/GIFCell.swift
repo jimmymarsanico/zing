@@ -63,6 +63,8 @@ final class GIFCellView: NSView {
     /// Snapshots force the hover buttons on, since nothing can hover offscreen.
     var forcesHover = false { didSet { refreshChrome() } }
     private var isHovering = false { didSet { if oldValue != isHovering { refreshChrome() } } }
+    var showsFavoriteBadgeAtRest = true { didSet { if oldValue != showsFavoriteBadgeAtRest { refreshChrome() } } }
+    var isDeemphasized = false { didSet { if oldValue != isDeemphasized { alphaValue = isDeemphasized ? 0.35 : 1 } } }
     /// nil hides the bar; 0…1 shows download progress.
     var progress: Double? { didSet { refreshProgress() } }
 
@@ -89,7 +91,7 @@ final class GIFCellView: NSView {
         ring.layer?.cornerCurve = .continuous
 
         progressTrack.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
-        progressTrack.layer?.cornerRadius = 3
+        progressTrack.layer?.cornerRadius = 4
         progressTrack.layer?.masksToBounds = true
         progressFill.wantsLayer = true
         progressFill.layer?.backgroundColor = Theme.bolt.cgColor
@@ -130,6 +132,9 @@ final class GIFCellView: NSView {
         refreshChrome()
     }
 
+    /// True once the tile itself is showing a frame.
+    var hasFrame: Bool { imageView.layer?.contents != nil }
+
     func releasePlayer() {
         if let layer = imageView.layer { player?.detach(from: layer) }
         player = nil
@@ -142,7 +147,7 @@ final class GIFCellView: NSView {
         imageView.frame = bounds
         keyline.frame = bounds.insetBy(dx: -5, dy: -5)
         ring.frame = bounds.insetBy(dx: -3.5, dy: -3.5)
-        progressTrack.frame = NSRect(x: 8, y: 8, width: max(bounds.width - 16, 0), height: 6)
+        progressTrack.frame = NSRect(x: 7, y: 7, width: max(bounds.width - 14, 0), height: 8)
         CATransaction.commit()
         refreshProgress()
         refreshChrome()
@@ -170,7 +175,7 @@ final class GIFCellView: NSView {
         favoriteButton.tint = isFavorite ? Theme.bolt : .white
         favoriteButton.toolTip = isFavorite ? "Remove from Favorites (⌘D)" : "Favorite (⌘D)"
         // A favorite keeps its star visible so the state is readable at rest.
-        favoriteButton.isHidden = !(hovering || isFavorite)
+        favoriteButton.isHidden = !(hovering || (isFavorite && showsFavoriteBadgeAtRest))
         saveButton.isHidden = !hovering || narrow
         // Top-right corner (the view is not flipped: maxY is the top edge).
         // The star sits in the corner unless the save button is there.
@@ -244,6 +249,7 @@ final class GIFCellItem: NSCollectionViewItem {
         cell.releasePlayer()
         cell.resetHover()
         cell.progress = nil
+        cell.isDeemphasized = false
     }
 }
 

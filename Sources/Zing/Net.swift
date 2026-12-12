@@ -19,7 +19,7 @@ enum Net {
         config.requestCachePolicy = .useProtocolCachePolicy
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForResource = 15 * 60
         config.waitsForConnectivity = false
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false

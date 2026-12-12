@@ -33,6 +33,12 @@ struct ShortcutRecorder: View {
             }
         }
         .onDisappear { stopRecording() }
+        // onDisappear does not fire when the Settings window is closed (the
+        // window is kept, not released), and a recorder left running would
+        // swallow every keystroke. The window says so explicitly.
+        .onReceive(NotificationCenter.default.publisher(for: SettingsWindowController.didCloseNotification)) { _ in
+            stopRecording()
+        }
     }
 
     private func toggleRecording() {

@@ -27,14 +27,14 @@ enum ProviderError: Error, Equatable {
     var title: String {
         switch self {
         case .offline: return "You’re offline"
-        case .unavailable: return "Tenor isn’t answering right"
+        case .unavailable: return "Can’t load GIFs from Tenor"
         }
     }
 
     var detail: String {
         switch self {
         case .offline:
-            return "Zing can’t reach Tenor. Check your connection and try again."
+            return "Zing can’t reach Tenor. Check your connection and try again — or press Esc for your saved GIFs."
         case .unavailable:
             return "Tenor may have changed something. Try again in a moment — if it keeps happening, Zing needs an update."
         }

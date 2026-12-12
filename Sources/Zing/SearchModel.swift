@@ -127,7 +127,7 @@ final class SearchModel {
         resultsNext = items.isEmpty ? nil : next
         resultsQuery = text
         phase = .loaded
-        store(text)
+        if !cached { store(text) } // a cache hit must not renew its own lifetime
         Timings.shared.resultsArrived(count: items.count, cached: cached)
         onChange?()
     }
@@ -155,12 +155,17 @@ final class SearchModel {
                 let page = try? await provider.search(query: text, cursor: cursor)
                 guard let self, self.generation == generation, !Task.isCancelled else { return }
                 self.isLoadingMore = false
-                // A failed page just ends the list; the results so far stay.
+                guard let page else {
+                    // A failed page keeps the cursor: the next nudge retries.
+                    self.onChange?()
+                    return
+                }
                 let known = Set(self.results.map(\.id))
-                let fresh = (page?.items ?? []).filter { !known.contains($0.id) }
+                let fresh = page.items.filter { !known.contains($0.id) }
                 self.results += fresh
-                self.resultsNext = fresh.isEmpty ? nil : page?.next
-                self.store(text)
+                self.resultsNext = fresh.isEmpty ? nil : page.next
+                self.cache[text.lowercased()]?.items = self.results
+                self.cache[text.lowercased()]?.next = self.resultsNext
                 self.onChange?()
             }
         } else {
@@ -171,10 +176,12 @@ final class SearchModel {
                 let page = try? await provider.trending(cursor: cursor)
                 guard let self, !Task.isCancelled else { return }
                 self.isLoadingMore = false
-                let known = Set(self.trending.map(\.id))
-                let fresh = (page?.items ?? []).filter { !known.contains($0.id) }
-                self.trending += fresh
-                self.trendingNext = fresh.isEmpty ? nil : page?.next
+                if let page {
+                    let known = Set(self.trending.map(\.id))
+                    let fresh = page.items.filter { !known.contains($0.id) }
+                    self.trending += fresh
+                    self.trendingNext = fresh.isEmpty ? nil : page.next
+                }
                 if !self.isSearching { self.onChange?() }
             }
         }

@@ -15,7 +15,13 @@ final class GIFDownload {
     private(set) var state: State = .running(fraction: 0)
     /// True once something (copy, save, favorite) needs the result, so that a
     /// moving selection no longer cancels it.
-    var isClaimed = false
+    private(set) var claims = 0
+    var isClaimed: Bool { claims > 0 }
+
+    /// Each waiter (copy, save, favorite) claims the download and releases it
+    /// if it stops caring; one giving up never cancels it for another.
+    func claim() { claims += 1 }
+    func releaseClaim() { claims = max(claims - 1, 0) }
 
     fileprivate var task: URLSessionDownloadTask?
     fileprivate var progressObservation: NSKeyValueObservation?
@@ -239,6 +245,28 @@ final class MediaStore {
         return CGImageSourceGetCount(source)
     }
 
+    /// True when the favorite's own copy of the GIF is on disk.
+    func hasFavoriteFile(for item: GIFItem) -> Bool {
+        fileManager.fileExists(atPath: favoriteGIFURL(for: item).path)
+    }
+
+    /// The file to put on the clipboard. Always a path inside the cache, so
+    /// un-favoriting a GIF a moment after copying it cannot pull the file
+    /// out from under the paste.
+    func clipboardFile(for item: GIFItem, source: URL) -> URL {
+        let cached = cacheURL(for: item)
+        if source.standardizedFileURL == cached.standardizedFileURL { return source }
+        if !fileManager.fileExists(atPath: cached.path) {
+            try? fileManager.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do {
+                try fileManager.linkItem(at: source, to: cached)
+            } catch {
+                guard (try? fileManager.copyItem(at: source, to: cached)) != nil else { return source }
+            }
+        }
+        return cached
+    }
+
     /// Marks a file as just used so pruning leaves it alone.
     func touch(_ url: URL) {
         try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
@@ -279,8 +307,14 @@ final class MediaStore {
 
     /// Copies the GIF and its preview into the favorites folder, downloading
     /// whatever is missing. Safe to call repeatedly.
-    func preserveFavorite(_ item: GIFItem) async {
+    func preserveFavorite(_ item: GIFItem, stillWanted: @escaping @MainActor () -> Bool) async {
         let directory = favoriteDirectory(for: item.id)
+        defer {
+            // Toggled back off while we were working: leave nothing behind.
+            Task { @MainActor in
+                if !stillWanted() { try? FileManager.default.removeItem(at: directory) }
+            }
+        }
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
         let previewURL = favoritePreviewURL(for: item.id)
@@ -293,12 +327,11 @@ final class MediaStore {
         guard !fileManager.fileExists(atPath: gifURL.path) else { return }
         let download = await MainActor.run { () -> GIFDownload in
             let download = self.download(item)
-            download.isClaimed = true
+            download.claim()
             return download
         }
-        guard let source = try? await download.value() else { return }
-        // Still a favorite? The user may have toggled it back off meanwhile.
-        guard fileManager.fileExists(atPath: directory.path) else { return }
+        guard let source = try? await download.value(), await stillWanted() else { return }
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         if source != gifURL, !fileManager.fileExists(atPath: gifURL.path) {
             try? fileManager.copyItem(at: source, to: gifURL)
         }

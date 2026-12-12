@@ -23,6 +23,13 @@ actor TenorProvider: GIFProvider {
     private let session: URLSession
     private let defaults: UserDefaults
     private var keyTask: Task<String, Error>?
+    /// When key discovery last failed or a background refresh last started,
+    /// so a tenor.com that stopped embedding the key is not re-fetched on
+    /// every query.
+    private var lastDiscoveryFailure = Date.distantPast
+    private var lastRefreshAttempt = Date.distantPast
+    private static let discoveryBackoff: TimeInterval = 60
+    private static let refreshBackoff: TimeInterval = 60 * 60
 
     /// Which route served the most recent successful request.
     private(set) var lastRoute: Route?
@@ -59,8 +66,10 @@ actor TenorProvider: GIFProvider {
         if cachedKey == nil {
             _ = try? await discoverKey()
         } else if let fetched = defaults.object(forKey: Self.keyDateDefaultsKey) as? Date,
-                  Date().timeIntervalSince(fetched) > Self.keyMaxAge {
-            _ = try? await discoverKey()
+                  Date().timeIntervalSince(fetched) > Self.keyMaxAge,
+                  Date().timeIntervalSince(lastRefreshAttempt) > Self.refreshBackoff {
+            lastRefreshAttempt = Date()
+            _ = try? await discoverKey(force: true)
         }
     }
 
@@ -70,6 +79,7 @@ actor TenorProvider: GIFProvider {
                        page: () async throws -> GIFPage,
                        cursor: String?) async throws -> GIFPage {
         var jsonFailure = "forced"
+        var jsonWasConnectivity = false
         if !forcePageRoute {
             do {
                 let result = try await json()
@@ -77,13 +87,20 @@ actor TenorProvider: GIFProvider {
                 return result
             } catch {
                 if Net.isCancellation(error) { throw CancellationError() }
-                if Net.isConnectivityError(error) { throw ProviderError.offline }
+                // Even a connectivity error falls through: the JSON host
+                // being unreachable while tenor.com still works is exactly
+                // what the page route is for. If we really are offline, the
+                // page route fails the same way a moment later.
                 jsonFailure = String(describing: error)
+                jsonWasConnectivity = Net.isConnectivityError(error)
                 NSLog("Zing: Tenor JSON route failed (%@); trying the page route", jsonFailure)
             }
         }
         // The page route has no cursor: it can only stand in for page one.
-        guard cursor == nil else { throw ProviderError.unavailable("json: \(jsonFailure); no paging on page route") }
+        guard cursor == nil else {
+            throw jsonWasConnectivity ? ProviderError.offline
+                                      : ProviderError.unavailable("json: \(jsonFailure); no paging on page route")
+        }
         do {
             let result = try await page()
             lastRoute = .page
@@ -132,8 +149,10 @@ actor TenorProvider: GIFProvider {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 400 || status == 401 || status == 403 {
-            // 400 is what an invalid key returns (API_KEY_INVALID).
+        // An invalid key comes back as 400 with reason API_KEY_INVALID; a
+        // plain 400 (bad parameter) is not a reason to re-discover the key.
+        let body = status == 400 ? String(decoding: data.prefix(4096), as: UTF8.self) : ""
+        if status == 401 || status == 403 || body.contains("API_KEY_INVALID") || body.contains("API key") {
             throw RouteError.keyRejected
         }
         guard status == 200 else { throw RouteError.http(status) }
@@ -155,9 +174,11 @@ actor TenorProvider: GIFProvider {
     private func currentKey() async throws -> String {
         if let key = cachedKey {
             if let fetched = defaults.object(forKey: Self.keyDateDefaultsKey) as? Date,
-               Date().timeIntervalSince(fetched) > Self.keyMaxAge, keyTask == nil {
+               Date().timeIntervalSince(fetched) > Self.keyMaxAge, keyTask == nil,
+               Date().timeIntervalSince(lastRefreshAttempt) > Self.refreshBackoff {
                 // Stale but probably still valid: use it now, refresh behind.
-                Task { _ = try? await self.discoverKey() }
+                lastRefreshAttempt = Date()
+                Task { _ = try? await self.discoverKey(force: true) }
             }
             return key
         }
@@ -166,8 +187,11 @@ actor TenorProvider: GIFProvider {
 
     /// Reads the key from tenor.com. Concurrent callers share one request.
     @discardableResult
-    func discoverKey() async throws -> String {
+    func discoverKey(force: Bool = false) async throws -> String {
         if let keyTask { return try await keyTask.value }
+        if !force, Date().timeIntervalSince(lastDiscoveryFailure) < Self.discoveryBackoff {
+            throw ProviderError.unavailable("key discovery failed recently; backing off")
+        }
         let session = self.session
         let task = Task<String, Error> {
             let html = try await Self.fetchHTML("https://tenor.com/", session: session)
@@ -175,7 +199,13 @@ actor TenorProvider: GIFProvider {
         }
         keyTask = task
         defer { keyTask = nil }
-        let key = try await task.value
+        let key: String
+        do {
+            key = try await task.value
+        } catch {
+            if !Net.isCancellation(error), !Net.isConnectivityError(error) { lastDiscoveryFailure = Date() }
+            throw error
+        }
         defaults.set(key, forKey: Self.keyDefaultsKey)
         defaults.set(Date(), forKey: Self.keyDateDefaultsKey)
         return key
@@ -204,8 +234,8 @@ actor TenorProvider: GIFProvider {
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        // A search with no results is served as a 404 page that still embeds
-        // an (empty) store, so let the parser decide.
+        // Let the parser decide about a 404: if the page still embeds a
+        // store, its (possibly empty) results are the answer.
         guard status == 200 || status == 404 else { throw RouteError.http(status) }
         return String(decoding: data, as: UTF8.self)
     }

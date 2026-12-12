@@ -25,8 +25,8 @@ final class Library {
         recents = Self.load(recentsURL)
         favoriteIDs = Set(favorites.map(\.id))
         // Finish any favorite whose files did not make it to disk last time.
-        for item in favorites where media.localFile(for: item) == nil {
-            Task { await media.preserveFavorite(item) }
+        for item in favorites where !media.hasFavoriteFile(for: item) {
+            preserve(item)
         }
     }
 
@@ -44,8 +44,7 @@ final class Library {
         } else {
             favorites.insert(item, at: 0)
             favoriteIDs.insert(item.id)
-            let media = self.media
-            Task { await media.preserveFavorite(item) }
+            preserve(item)
             nowFavorite = true
         }
         save(favorites, to: favoritesURL)
@@ -67,9 +66,33 @@ final class Library {
         onChange?()
     }
 
+    private func preserve(_ item: GIFItem) {
+        let media = self.media
+        Task { [weak self] in
+            await media.preserveFavorite(item) { self?.isFavorite(item.id) ?? false }
+        }
+    }
+
+    /// Loads a list item by item, so one entry a future version cannot read
+    /// does not take the rest down with it. A file that cannot be read at all
+    /// is set aside as .bak rather than silently overwritten by the next save.
     private static func load(_ url: URL) -> [GIFItem] {
         guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([GIFItem].self, from: data)) ?? []
+        if let items = try? JSONDecoder().decode([GIFItem].self, from: data) { return items }
+        if let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+            let decoder = JSONDecoder()
+            let items = raw.compactMap { entry -> GIFItem? in
+                guard let entryData = try? JSONSerialization.data(withJSONObject: entry) else { return nil }
+                return try? decoder.decode(GIFItem.self, from: entryData)
+            }
+            NSLog("Zing: %@ had unreadable entries; kept %d of %d", url.lastPathComponent, items.count, raw.count)
+            if !items.isEmpty { return items }
+        }
+        let backup = url.appendingPathExtension("bak")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.copyItem(at: url, to: backup)
+        NSLog("Zing: could not read %@; kept a copy as %@", url.lastPathComponent, backup.lastPathComponent)
+        return []
     }
 
     private func save(_ items: [GIFItem], to url: URL) {

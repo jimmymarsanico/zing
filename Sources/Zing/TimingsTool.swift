@@ -39,6 +39,18 @@ extension DevTools {
         }
         let shows = values("hotkey-to-shown")
 
+        // 1b. Summon after a long absence (query reset, grid back to home).
+        controller.simulateTyping("ok")
+        spin(0.6)
+        controller.hide()
+        controller.simulateLongAbsence()
+        spin(0.1)
+        controller.show()
+        spin(0.3)
+        let coldShow = values("hotkey-to-shown").last
+        controller.hide()
+        spin(0.15)
+
         // 2. Type a query: results, then the first moving preview.
         controller.show()
         spin(0.4)
@@ -89,8 +101,43 @@ extension DevTools {
         for _ in 0..<9 { controller.simulateMove(.right) }
         let coldItem = controller.grid.selectedItem
         controller.simulateReturn()
+        // While it downloads, stray keys must not cancel it or reach the field.
+        var pendingLines: [String] = []
+        if controller.isCopyPending, let window = Optional(controller.panel),
+           let x = keyEvent(7, "x", window: window),
+           let arrow = keyEvent(124, String(UnicodeScalar(NSRightArrowFunctionKey)!), flags: [.numericPad, .function], window: window) {
+            let before = controller.grid.selection
+            NSApp.sendEvent(x)
+            NSApp.sendEvent(arrow)
+            let held = controller.fieldText == query && controller.grid.selection == before && controller.isCopyPending
+            pendingLines.append("\(held ? "ok  " : "FAIL") typing and arrows are ignored while a copy is downloading")
+        } else {
+            pendingLines.append("skip download finished before stray keys could be sent")
+        }
         wait(timeout: 40) { copied != nil }
+        pendingLines.append("\(copied?.0.id == coldItem?.id ? "ok  " : "FAIL") the copy still completes")
         let cold = last("return-to-clipboard-after-download") ?? samples.last { $0.name == "return-to-clipboard" && $0.note == coldItem?.filename }
+        controller.hide()
+        spin(0.3)
+
+        // 6. Type and hit Return before the results exist.
+        copied = nil
+        controller.show()
+        let typedAt = CACurrentMediaTime()
+        controller.simulateTyping("high five")
+        if let event = keyEvent(36, "\r", window: controller.panel) { NSApp.sendEvent(event) }
+        wait(timeout: 20) { copied != nil }
+        let typeReturn: Double? = copied == nil ? nil : (CACurrentMediaTime() - typedAt) * 1000
+        let typeReturnItem = copied?.0
+        controller.hide()
+        spin(0.3)
+
+        // 7. The same GIF in two home sections: both tiles must animate.
+        if let first = controller.model.trending.first { Library.shared.addRecent(first) }
+        controller.simulateLongAbsence()
+        controller.show()
+        wait(timeout: 8) { controller.grid.visiblePreviewsReady }
+        let duplicatesOK = controller.grid.visiblePreviewsReady
         controller.hide()
         spin(0.2)
 
@@ -107,6 +154,7 @@ extension DevTools {
         }
 
         print("timings for “\(query)” (route: \((try? await_ { await provider.lastRoute })??.rawValue ?? "?"))")
+        print("  summon after a long absence     \(ms(coldShow))   target < 100 ms   \(verdict(coldShow, 100))")
         print("  summon → panel shown            median \(ms(median)), worst \(ms(sortedShows.last)), first \(ms(shows.first))   target < 100 ms   \(verdict(sortedShows.last, 100))")
         print("  keystroke → results             \(ms(results?.milliseconds)) (includes \(Int(SearchModel.debounce * 1000)) ms debounce)   \(results?.note ?? "")")
         print("  keystroke → first preview       \(ms(firstPreview?.milliseconds))   target < 700 ms   \(verdict(firstPreview?.milliseconds, 700))")
@@ -116,10 +164,13 @@ extension DevTools {
         print("  clipboard contract after copy   \(contract.isEmpty ? "ok" : contract.joined(separator: "; "))")
         print(String(format: "  animation                       %d previews on screen, %.0f frames/s, %.0f%% of one core, app footprint %.0f MB",
                      visibleCells, framesPerSecond, cpuPercent, footprint))
-        for line in keyboard.lines { print("  keyboard                        \(line)") }
+        for line in keyboard.lines + pendingLines { print("  keyboard                        \(line)") }
+        print("  type, Return at once → clipboard \(ms(typeReturn))   \(typeReturnItem?.filename ?? "nothing copied"), \(megabytes(typeReturnItem))   \(typeReturn == nil ? "FAIL" : "ok")")
+        print("  same GIF in two home sections   \(duplicatesOK ? "ok   every visible tile shows a frame" : "FAIL a tile stayed blank")")
 
         let ok = (sortedShows.last ?? 1000) <= 100 && (firstPreview?.milliseconds ?? 10_000) <= 700
-            && (warm?.milliseconds ?? 10_000) <= 300 && contract.isEmpty && keyboard.ok
+            && (warm?.milliseconds ?? 10_000) <= 300 && contract.isEmpty && keyboard.ok && typeReturn != nil && duplicatesOK
+            && !pendingLines.contains { $0.hasPrefix("FAIL") } && (coldShow ?? 1000) <= 100
         return ok ? 0 : 1
     }
 

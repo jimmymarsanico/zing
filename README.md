@@ -18,7 +18,7 @@ Zing is a tiny macOS menu bar app for people who answer messages in GIFs. Press 
 What lands on the clipboard is **the GIF file itself**: a real animated GIF, never a frozen thumbnail and never a link.
 
 <p align="center">
-  <img src="assets/screenshot.png" width="720" alt="The Zing panel showing a grid of animated GIF results for “thumbs up”, with the first one selected">
+  <img src="assets/screenshot.png" width="720" alt="The Zing panel showing a grid of animated GIF results for “excited cat”, with the first one selected">
 </p>
 
 ## Features
@@ -63,17 +63,24 @@ Press **⌃⌘G** anywhere (or click the bolt in the menu bar), type, and pick.
 | _type_ | Search — typing always goes to the search field |
 | **← → ↑ ↓** | Move the selection through the grid |
 | **⌘↑ / ⌘↓** | Jump to the first / last GIF; **Page Up / Page Down** move three rows |
-| **↩ Return** | Copy the selected GIF and close; then ⌘V wherever you were |
+| **↩ Return** | Copy the selected GIF and close; then ⌘V wherever you were. Pressed before the results arrive, it copies the first one when they do |
+| **⌘C** | Same as Return, unless you have text selected in the search field |
 | **⌘S** | Save the selected GIF to your Desktop |
 | **⌘D** | Add or remove a favorite |
-| **Esc** | Clear the search; press again to close |
+| **Esc** | Cancel a copy that is still downloading, else clear the search, else close |
+| **Tab / ⇧Tab** | Next / previous GIF |
+| **⌘W** | Close |
 | **⌘,** | Settings |
 
 With the mouse: click a GIF to copy it, hover for the favorite and save buttons, and right-click for everything, including **Copy Link** for the times you do want the tenor.com URL.
 
+The arrow keys belong to the grid, so to move the caret inside the search field use **⌥←/→** or **⌘←/→**. While a copy is downloading, every key except Esc is ignored, so a reflexive ⌘V cannot cancel it; clicking away lets it finish in the background and a small HUD confirms it.
+
+Reopen Zing within 20 seconds and your search is still there, selected, so typing replaces it; after a copy or a longer gap it opens fresh.
+
 With nothing typed, the panel shows your **Favorites**, the GIFs you **recently copied**, and what's **trending**. Keep scrolling (or arrowing) and more results load.
 
-Right-click the menu bar bolt for **Settings…** and **Quit Zing**. Settings holds the shortcut recorder, launch at login, and Clear Recents.
+Right-click the menu bar bolt for **Settings…** and **Quit Zing**. Settings holds the shortcut recorder, launch at login, Clear Recents, and a Quit button.
 
 ## How it works
 
@@ -81,7 +88,7 @@ Right-click the menu bar bolt for **Settings…** and **Quit Zing**. Settings ho
 
 Tenor no longer hands out API keys, so Zing has none. It talks to the same JSON endpoint that tenor.com's own search page uses (`tenor.googleapis.com/v2/search` and `/featured`), with the key that page embeds. The key is read at runtime from a tenor.com page (`<script id="data">`, base64 JSON, field `API_V2_KEY`), cached, refreshed at most daily, and re-read immediately if a request is rejected; it is never written into this repository.
 
-If that endpoint or the key lookup fails, Zing falls back to fetching the tenor.com search page itself and reading the results embedded in its `<script id="store-cache">`. They are located by shape (an object with a `results` array whose entries have `media_formats`) rather than by key name. This route is slower, gives one page of results, and mangles punctuation.
+If that endpoint or the key lookup fails for any reason (including the JSON host alone being unreachable), Zing falls back to fetching the tenor.com search page itself and reading the results embedded in its `<script id="store-cache">`. They are located by shape (an object with a `results` array whose entries have `media_formats`) rather than by key name. This route is slower, gives one page of results, and mangles punctuation.
 
 **Both routes are undocumented and will break someday.** That is the honest cost of not having a key. Everything Tenor-specific lives in two files (`TenorProvider.swift`, `TenorParser.swift`) behind a small `GIFProvider` protocol, failures show up in the panel as a plain message rather than an empty grid, and one command tells you what broke:
 
@@ -100,7 +107,7 @@ A copy downloads the full GIF to `~/Library/Caches/com.jimmymarsanico.Zing/gifs/
 
 The file stays put after the panel closes (the paste needs it). The cache is pruned to 7 days or 100 MB, and never anything used in the last hour. `--smoke-test` asserts this whole contract.
 
-Full GIFs can be large (the median on a results page is about 1.3 MB; the largest seen was 13.9 MB). Above 5 MB Zing takes whichever of Tenor's `gif` and `mediumgif` renditions is smaller. If you press Return before a download finishes, the panel stays open with a progress bar and completes the copy when the file lands.
+Full GIFs can be large (the median on a results page is about 1.3 MB; the largest seen was 13.9 MB). Above 5 MB Zing takes whichever of Tenor's `gif` and `mediumgif` renditions is smaller. If you press Return before a download finishes, the panel stays open, dims everything else, shows progress, and completes the copy when the file lands.
 
 ### The grid
 
@@ -109,19 +116,20 @@ Fifty animating images is the part that is easy to get wrong, so it was measured
 - Decoded frames are the expensive thing: one 200×150, 41-frame preview is about 5 MB decoded, so a decoded page of 50 would be around 245 MB. Zing never holds them. Each visible preview keeps its _encoded_ bytes and decodes frames in order, just before they are due, on a background queue: about 0.3 ms per frame for Tenor's small `tinywebp` and about 1 ms for the full-size `webp`, measured on an M1.
 - One shared timer drives every visible cell, decodes the due frames in parallel, and commits them in a single main-thread transaction. If the main thread is busy, ticks are skipped rather than queued.
 - The small preview appears first (fast: a few tens of kilobytes). Once scrolling and the selection have been still for 300 ms, the cells on screen are swapped to the sharp `webp` rendition without restarting their animation. `tinywebp` alone is only 200 px wide and looks soft on a Retina display.
-- Only cells on screen exist. Players for GIFs that scrolled away are paused and dropped, and all decoding stops when the panel is hidden.
+- Only cells on screen exist. Players for GIFs that scrolled away are paused and dropped, and all decoding stops when the panel is hidden. After a minute hidden the decoders are released too; tiles keep their last frame, so the next summon still opens on pictures.
 
 Measured on an M1 MacBook (release build, `Zing --timings`):
 
 | | Measured | Target |
 |---|---|---|
-| Summon → panel shown and focused | ~20 ms typical, ~60 ms the first time | < 100 ms |
+| Summon → panel shown and focused | ~20 ms typical, ~55 ms the first time, ~50 ms after a long absence | < 100 ms |
 | Last keystroke → results (includes the 160 ms debounce) | ~240 ms | |
 | Last keystroke → first moving preview | ~340 ms | < 700 ms |
 | Repeated query | < 1 ms | instant |
 | Return → on the clipboard, GIF prefetched | ~2 ms | < 300 ms |
-| Return → on the clipboard, not prefetched (2.6 MB) | ~600 ms, with progress | |
-| 21 sharp previews animating | ~300 frames/s, ~45% of one core, ~80 MB app footprint | bounded |
+| Return → on the clipboard, not prefetched (2.6 MB) | ~400–600 ms, with progress | |
+| Type a query and press Return immediately → on the clipboard | ~570 ms (0.7 MB GIF) | |
+| 21 sharp previews animating | ~300 frames/s, ~45% of one core, ~100 MB app footprint | bounded |
 
 A `WKWebView` grid was the fallback plan and was not needed.
 

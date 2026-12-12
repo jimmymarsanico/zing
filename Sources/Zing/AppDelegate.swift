@@ -6,9 +6,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var panelController: PanelController!
-    private lazy var settingsWindowController = SettingsWindowController(
-        onClearRecents: { Library.shared.clearRecents() },
-        onTryIt: { [weak self] in self?.tryIt() })
+    /// Built on first use; `settingsIsOpen` asks without building it, so a
+    /// summon never pays for constructing a window it does not need.
+    private var settingsStorage: SettingsWindowController?
+    private var settingsWindowController: SettingsWindowController {
+        if let settingsStorage { return settingsStorage }
+        let controller = SettingsWindowController(
+            onClearRecents: { Library.shared.clearRecents() },
+            onTryIt: { [weak self] in self?.tryIt() })
+        settingsStorage = controller
+        return controller
+    }
+    private var settingsIsOpen: Bool { settingsStorage?.isOpen == true }
 
     // MARK: - NSApplicationDelegate
 
@@ -79,8 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.panelController.show()
             completion?()
         }
-        if settingsWindowController.isOpen || (NSApp.isActive && !panelController.isVisible) {
-            settingsWindowController.closeIfOpen()
+        if settingsIsOpen || (NSApp.isActive && !panelController.isVisible) {
+            settingsStorage?.closeIfOpen()
             NSApp.hide(nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: open)
         } else {

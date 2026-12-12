@@ -26,6 +26,7 @@ struct SettingsView: View {
                 step("1", "Press \(store.summon?.display ?? "your shortcut") in any app (or click the bolt in the menu bar).")
                 step("2", "Type what you’re after. Arrow keys pick a GIF.")
                 step("3", "Press Return to copy it, then ⌘V to paste.")
+                step("4", "⌘D favorites a GIF and ⌘S saves it to your Desktop. Favorites and recent copies appear when the search is empty.")
             }
 
             Divider()
@@ -50,6 +51,7 @@ struct SettingsView: View {
                     recentsCleared = true
                 }
                 .disabled(recentsCleared)
+                Button("Quit Zing") { NSApp.terminate(nil) }
                 Spacer()
                 Button("Try It") { onTryIt() }
                     .keyboardShortcut(.defaultAction)
@@ -57,7 +59,10 @@ struct SettingsView: View {
         }
         .padding(20)
         .frame(width: 400)
-        .onAppear { recentsCleared = false }
+        .onReceive(NotificationCenter.default.publisher(for: SettingsWindowController.willShowNotification)) { _ in
+            recentsCleared = false
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
     }
 
     private func step(_ number: String, _ text: String) -> some View {
